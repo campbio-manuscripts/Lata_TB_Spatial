@@ -1,0 +1,317 @@
+---
+title: "TB lung Xenium: major cell types (Figure panels A and B)"
+output: html_document
+params:
+  giotto_dir: "combined_slide1_2_reso1"
+  out_dir: "figures"
+---
+
+Reproduces two panels from the combined Xenium object (slides 1 + 2,
+Leiden resolution 1):
+
+- **Panel A**: UMAP of all cells, coloured by major cell type.
+- **Panel B**: dot plot of marker genes across the major cell types.
+
+Both panels use the same cluster-to-cell-type table, so the two always agree.
+Panels C-J (epithelial cells) are in `epithelial.Rmd`.
+
+Set `giotto_dir` to the folder saved with `saveGiotto()`, for example:
+
+```r
+rmarkdown::render("/restricted/projectnb/camplab/home/jiaqi/TB_figure_code/sorted_codes/major_cell_types.Rmd",
+                  params = list(giotto_dir = "/restricted/projectnb/camplab/home/jiaqi/combined_slide1_2_reso1"))
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## Setup
+
+The Python environment (`giotto_cellpose`) is created once; see `README.md`.
+
+```{r libraries}
+reticulate::use_condaenv("giotto_cellpose")
+
+library(GiottoUtils)
+library(GiottoClass)
+library(GiottoVisuals)
+library(Giotto)
+library(ggplot2)
+library(dplyr)
+library(Matrix)
+
+dir.create(params$out_dir, showWarnings = FALSE)
+```
+
+## Load the Giotto object
+
+```{r load}
+combined_pros <- loadGiotto(path_to_folder = params$giotto_dir)
+
+cluster_col <- "leiden_clus"
+```
+
+## Cluster to cell-type annotation (shared by A and B)
+
+One row per major cell type. `label_a` is the name used in the panel A
+legend, `label_b` the name on the panel B axis. Leiden clusters not listed
+here (10, 13 and 25) are shown as "Unassigned".
+
+```{r annotation}
+cell_types <- data.frame(
+  label_a  = c("Alveolar Transitional", "AT1", "Ciliated / Club",
+               "Endothelium", "Lymphatic", "(Myo)fibroblasts",
+               "Recruited Macrophages", "Intermediate Macrophages",
+               "Resident Macrophages", "Dendritic Cell",
+               "T Cells", "B Cells"),
+  label_b  = c("Alveolar transitional", "AT1", "Ciliated / club",
+               "Endothelium", "Lymphatic", "(Myo)fibroblasts",
+               "Recruited macrophages", "Intermediate macrophages",
+               "Resident macrophages", "Dendritic cells",
+               "T cells", "B cells"),
+  lineage  = c(rep("Epithelial", 3), rep("Stromal", 3),
+               rep("Myeloid", 4), rep("Lymphoid", 2)),
+  colour   = c("#E67E7E", "#F2A6A6", "#E8B18C",
+               "#8CC5D3", "#2785AE", "#CBBBAE",
+               "#168C86", "#59A96A", "#B0CE82", "#DDAA32",
+               "#425D93", "#8CA1C4"),
+  clusters = c("7,11,17,21", "18", "14",
+               "4,9,19", "26", "5,23",
+               "1,8,12,22", "3", "6,24", "20",
+               "2,15", "16"),
+  stringsAsFactors = FALSE
+)
+unassigned_label  <- "Unassigned"
+unassigned_colour <- "#D8D8D8"
+
+# one row per Leiden cluster -> row of cell_types
+cluster_long <- data.frame(
+  cluster = trimws(unlist(strsplit(cell_types$clusters, ","))),
+  row     = rep(seq_len(nrow(cell_types)),
+                lengths(strsplit(cell_types$clusters, ",")))
+)
+stopifnot(!anyDuplicated(cluster_long$cluster))
+
+# annotate every cell
+meta <- pDataDT(combined_pros)
+idx  <- cluster_long$row[match(as.character(meta[[cluster_col]]),
+                               cluster_long$cluster)]
+meta$label_a <- ifelse(is.na(idx), unassigned_label, cell_types$label_a[idx])
+meta$label_b <- ifelse(is.na(idx), unassigned_label, cell_types$label_b[idx])
+
+unmapped <- table(meta[[cluster_col]][is.na(idx)])
+message("Unassigned Leiden clusters (cells): ",
+        paste0(names(unmapped), " (", unmapped, ")", collapse = ", "))
+table(meta$label_a)
+
+# vector is in pDataDT() order, which is what addCellMetadata() expects
+combined_pros <- addCellMetadata(
+  gobject      = combined_pros,
+  new_metadata = meta$label_a,
+  vector_name  = "major_cell_type"
+)
+```
+
+## Panel A: UMAP of major cell types
+
+Legend is filled row by row in three columns: epithelial, myeloid,
+lymphoid, stromal, then Unassigned.
+
+```{r panel-a, fig.width = 7.1, fig.height = 6.7}
+cell_colors <- c(setNames(cell_types$colour, cell_types$label_a),
+                 setNames(unassigned_colour, unassigned_label))
+
+legend_order <- c(
+  cell_types$label_a[order(match(cell_types$lineage,
+                                 c("Epithelial", "Myeloid",
+                                   "Lymphoid", "Stromal")))],
+  unassigned_label
+)
+
+p_a <- plotUMAP(
+  combined_pros,
+  cell_color          = "major_cell_type",
+  cell_color_code     = cell_colors,
+  point_size          = 0.01,
+  point_shape         = "no_border",
+  point_alpha         = 0.85,
+  show_cluster_center = FALSE,
+  show_center_label   = FALSE,
+  show_legend         = TRUE,
+  show_plot           = FALSE,
+  return_plot         = TRUE,
+  save_plot           = FALSE
+)
+
+p_a <- p_a +
+  scale_colour_manual(values = cell_colors, breaks = legend_order,
+                      na.translate = FALSE) +
+  coord_fixed(ratio = 1) +
+  labs(title = NULL, x = "UMAP 1", y = "UMAP 2",
+       colour = NULL, fill = NULL) +
+  theme_classic(base_size = 9, base_family = "sans") +
+  theme(
+    plot.title        = element_blank(),
+    axis.text         = element_blank(),
+    axis.ticks        = element_blank(),
+    axis.line         = element_line(linewidth = 0.35),
+    axis.title        = element_text(size = 9),
+    legend.position   = "bottom",
+    legend.title      = element_blank(),
+    legend.text       = element_text(size = 9),
+    legend.key        = element_blank(),
+    legend.key.width  = grid::unit(3, "mm"),
+    legend.key.height = grid::unit(4, "mm"),
+    legend.spacing.x  = grid::unit(1, "mm"),
+    plot.margin       = margin(6, 6, 6, 6)
+  ) +
+  guides(colour = guide_legend(ncol = 3, byrow = TRUE,
+                               override.aes = list(size = 2.5, alpha = 1)))
+
+p_a
+
+ggsave(file.path(params$out_dir, "FigA_umap_cell_types.pdf"), p_a,
+       width = 180, height = 170, units = "mm",
+       device = grDevices::cairo_pdf, bg = "white")
+```
+
+## Panel B: marker dot plot by major cell type
+
+Columns are grouped by lineage; rows are grouped by the programme each
+marker reports. Colour is the mean expression z-scored across cell types
+(clipped at +/- 2.5); dot size is the percentage of cells with
+expression > 0. Only cells with a Leiden cluster are included.
+
+```{r panel-b, fig.width = 7.1, fig.height = 6.1}
+gene_groups <- list(
+  "AT2 / trans." = c("Lamp3", "Cldn7", "Ceacam1"),
+  "AT1"          = c("Ager", "Aqp5", "Hopx"),
+  "Airway"       = c("Foxj1", "Bpifb1"),
+  "Endoth."      = c("Pecam1", "Clec14a"),
+  "Lymphatic"    = c("Prox1"),
+  "Mesench."     = c("Col1a1", "Pdgfrb", "Pdgfra"),
+  "Macrophage"   = c("Arg1", "Nos2", "Itgam",   # recruited
+                     "Adgre1", "Mrc1",          # resident
+                     "Itgax"),
+  "DC"           = c("Fscn1"),
+  "Neutrophil"   = c("Ly6g"),
+  "T cell"       = c("Cd3d", "Cd3e", "Cd3g"),
+  "B cell"       = c("Cd19", "Cd79b")
+)
+gene_order <- unlist(gene_groups, use.names = FALSE)
+
+celltype_groups <- c(
+  split(cell_types$label_b,
+        factor(cell_types$lineage,
+               levels = c("Epithelial", "Stromal", "Myeloid", "Lymphoid"))),
+  list(" " = unassigned_label)   # blank strip above Unassigned
+)
+celltype_order <- unlist(celltype_groups, use.names = FALSE)
+
+expr_norm <- getExpression(
+  gobject   = combined_pros,
+  values    = "normalized",
+  spat_unit = "cell",
+  feat_type = "rna",
+  output    = "matrix"
+)
+missing_genes <- setdiff(gene_order, rownames(expr_norm))
+if (length(missing_genes)) {
+  stop("Panel genes not in the expression matrix: ",
+       paste(missing_genes, collapse = ", "))
+}
+expr_mark <- expr_norm[gene_order, , drop = FALSE]
+
+dt <- meta[!is.na(meta[[cluster_col]]), ]
+message(sum(dt$cell_ID %in% colnames(expr_mark)), " of ", nrow(dt),
+        " cells found in the expression matrix")
+
+## 1) summarise per cell type
+dot_df <- bind_rows(lapply(celltype_order, function(ct) {
+  cell_ids <- intersect(dt$cell_ID[dt$label_b == ct], colnames(expr_mark))
+  if (length(cell_ids) == 0) {
+    warning("No cells for '", ct, "'")
+    return(NULL)
+  }
+  sub_mat <- expr_mark[, cell_ids, drop = FALSE]
+  data.frame(
+    cell_type = ct,
+    gene      = gene_order,
+    avg_expr  = as.numeric(Matrix::rowMeans(sub_mat)),
+    pct_expr  = as.numeric(Matrix::rowMeans(sub_mat > 0)) * 100
+  )
+}))
+
+## 2) row z-score, clipped for colour
+z_lim <- 2.5
+
+dot_df <- dot_df %>%
+  group_by(gene) %>%
+  mutate(
+    avg_scaled = if (isTRUE(sd(avg_expr) > 0)) {
+      as.numeric(scale(avg_expr))
+    } else {
+      0
+    },
+    avg_scaled = pmin(pmax(avg_scaled, -z_lim), z_lim)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    ct_group   = factor(rep(names(celltype_groups), lengths(celltype_groups))[
+                          match(cell_type, celltype_order)],
+                        levels = names(celltype_groups)),
+    gene_group = factor(rep(names(gene_groups), lengths(gene_groups))[
+                          match(gene, gene_order)],
+                        levels = names(gene_groups)),
+    cell_type  = factor(cell_type, levels = celltype_order),
+    gene       = factor(gene, levels = rev(gene_order))
+  )
+
+## 3) plot
+p_b <- ggplot(dot_df, aes(x = cell_type, y = gene)) +
+  geom_point(aes(size = pct_expr, fill = avg_scaled),
+             shape = 21, colour = "grey30", stroke = 0.15) +
+  facet_grid(gene_group ~ ct_group,
+             scales = "free", space = "free", switch = "y") +
+  scale_size_area(max_size = 4, limits = c(0, 100),
+                  breaks = c(25, 50, 75, 100),
+                  name = "Cells\nexpressing (%)") +
+  scale_fill_viridis_c(option = "mako", direction = -1,
+                       limits = c(-z_lim, z_lim), breaks = c(-2, 0, 2),
+                       name = "Mean expression\n(row z-score)") +
+  labs(x = NULL, y = NULL) +
+  theme_classic(base_size = 9) +
+  theme(
+    axis.text.y       = element_text(size = 9, face = "italic",
+                                     colour = "black"),
+    axis.text.x       = element_text(size = 10, angle = 45, hjust = 1,
+                                     colour = "black"),
+    axis.line         = element_blank(),
+    axis.ticks        = element_line(linewidth = 0.25),
+    panel.border      = element_rect(fill = NA, linewidth = 0.25,
+                                     colour = "grey50"),
+    panel.spacing     = unit(1, "mm"),
+    strip.background  = element_blank(),
+    strip.placement   = "outside",
+    strip.text.x      = element_text(face = "bold", size = 9),
+    strip.text.y.left = element_blank(),
+    legend.key.size   = unit(3, "mm"),
+    legend.title      = element_text(size = 9),
+    legend.text       = element_text(size = 9)
+  ) +
+  guides(size = guide_legend(order = 1,
+                             override.aes = list(fill = "grey60")),
+         fill = guide_colourbar(order = 2, barheight = unit(18, "mm")))
+
+p_b
+
+ggsave(file.path(params$out_dir, "FigB_celltype_dotplot.pdf"), p_b,
+       width = 180, height = 155, units = "mm", useDingbats = FALSE)
+```
+
+## Session info
+
+```{r session-info}
+sessionInfo()
+```

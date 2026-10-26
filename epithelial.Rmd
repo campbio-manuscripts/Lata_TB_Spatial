@@ -1,0 +1,877 @@
+---
+title: "TB lung Xenium: epithelial cells (Figure panels C-J, Table S1)"
+output: html_document
+params:
+  sce_path: "Epithelial.rds"
+  out_dir: "figures"
+  table_dir: "tables"
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+Reproduces the epithelial panels C-J and Table S1 of the spatial
+transcriptome figure. Panels A and B (major cell types) are in
+`Figure_code.Rmd`.
+
+| Part | Panels | Input |
+|---------------------|---------------------------|------------------------|
+| 1\. Epithelial states | C, D, E, F, Table S1 | epithelial SCE (`sce_path`) |
+| 2\. Epithelial Celda modules | G, H, I, J | epithelial SCE |
+
+Render with, for example:
+
+``` r
+rmarkdown::render(
+  "/restricted/projectnb/camplab/home/jiaqi/TB_figure_code/sorted_codes/epithelial.Rmd",
+  params = list(sce_path = "/restricted/projectnb/camplab/home/jiaqi/TB_figure_code/Epithelial.rds"),
+  envir = new.env()
+)
+)
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# Setup
+
+```{r libraries}
+library(SingleCellExperiment)
+library(singleCellTK)   # getTSCANResults(), runNormalization(), runDEAnalysis()
+library(celda)
+library(TSCAN)          # reportEdges()
+library(scuttle)        # aggregateAcrossCells()
+library(Matrix)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(ggplot2)
+library(ggrepel)
+library(ggrastr)
+library(scales)
+library(ComplexHeatmap)
+library(circlize)
+library(grid)
+
+dir.create(params$out_dir, showWarnings = FALSE)
+dir.create(params$table_dir, showWarnings = FALSE)
+```
+
+## Shared helpers
+
+```{r helpers}
+z_lim <- 2.5   # dot plot (D): colour clipped at +/- z_lim
+
+# Per-group mean expression (z-scored per gene, clipped) and % of cells
+# with expression > 0, for a marker dot plot.
+#   expr        genes x cells matrix
+#   cell_group  group of each cell (column of expr); NA = left out
+#   col_groups  named list: column block -> groups, in plot order
+#   gene_groups named list: row block -> genes, in plot order
+dot_summary <- function(expr, cell_group, col_groups, gene_groups) {
+  col_order  <- unlist(col_groups, use.names = FALSE)
+  gene_order <- unlist(gene_groups, use.names = FALSE)
+
+  bind_rows(lapply(col_order, function(g) {
+    sub_mat <- expr[gene_order, which(cell_group == g), drop = FALSE]
+    if (ncol(sub_mat) == 0) {
+      warning("No cells for '", g, "'")
+      return(NULL)
+    }
+    data.frame(
+      group    = g,
+      gene     = gene_order,
+      avg_expr = as.numeric(Matrix::rowMeans(sub_mat)),
+      pct_expr = as.numeric(Matrix::rowMeans(sub_mat > 0)) * 100
+    )
+  })) %>%
+    group_by(gene) %>%
+    mutate(
+      avg_scaled = if (isTRUE(sd(avg_expr) > 0)) {
+        as.numeric(scale(avg_expr))
+      } else {
+        0
+      },
+      avg_scaled = pmin(pmax(avg_scaled, -z_lim), z_lim)
+    ) %>%
+    ungroup() %>%
+    mutate(
+      col_group = factor(
+        rep(names(col_groups), lengths(col_groups))[
+          match(group, col_order)],
+        levels = names(col_groups)),
+      gene_group = factor(
+        rep(names(gene_groups), lengths(gene_groups))[
+          match(gene, gene_order)],
+        levels = names(gene_groups)),
+      group = factor(group, levels = col_order),
+      gene  = factor(gene, levels = rev(gene_order))
+    )
+}
+
+# corner "UMAP 1 / UMAP 2" arrows (panels C and E)
+umap_arrows <- function(umap_df, len = 3) {
+  x0 <- min(umap_df$UMAP_1) - 0.5
+  y0 <- min(umap_df$UMAP_2) - 0.5
+  arr <- arrow(length = unit(1.5, "mm"), type = "closed")
+  list(
+    annotate("segment", x = x0, xend = x0 + len, y = y0, yend = y0,
+             arrow = arr, linewidth = 0.3),
+    annotate("segment", x = x0, xend = x0, y = y0, yend = y0 + len,
+             arrow = arr, linewidth = 0.3),
+    annotate("text", x = x0 + len / 2, y = y0 - 0.6, label = "UMAP 1",
+             size = 2.5),
+    annotate("text", x = x0 - 0.6, y = y0 + len / 2, label = "UMAP 2",
+             size = 2.5, angle = 90)
+  )
+}
+
+# save a UMAP 89 mm wide, with height following the UMAP aspect ratio
+save_umap <- function(p, umap_df, file, w = 89) {
+  xr <- diff(range(umap_df$UMAP_1))
+  yr <- diff(range(umap_df$UMAP_2))
+  ggsave(file.path(params$out_dir, file), p, width = w,
+         height = w * yr / xr, units = "mm", device = cairo_pdf)
+}
+```
+
+# Part 1. Epithelial states (panels C-F, Table S1)
+
+## Load the epithelial object
+
+`Epithelial.rds` holds all epithelial cells, with:
+
+-   the `celda_UMAP` reduced dimension and the `celda_CG` fit (Part 2);
+-   colData columns `celda_cluster_new` ("1"-"12", "F"), `Class` (lesion
+    stage), `TSCAN_clusters` and `TSCAN_pseudotime`;
+-   the singleCellTK TSCAN results (`analysisName = "Pseudotime"`).
+
+```{r load-sce}
+sce <- readRDS(params$sce_path)
+stopifnot(all(c("celda_cluster_new", "Class", "TSCAN_clusters",
+                "TSCAN_pseudotime") %in% colnames(colData(sce))))
+
+cluster_levels <- c(as.character(1:12), "F")
+cell_clusters  <- as.character(sce$celda_cluster_new)
+stopifnot(all(cell_clusters %in% cluster_levels))
+```
+
+## Shared definitions (cluster colours, lesion stages)
+
+Clusters 1-12 run blue to red; F (excluded from the trajectory) is grey.
+The same colours are used in panels C, F and I.
+
+```{r epithelial-shared}
+ramp <- colorRampPalette(c("#313695", "#4575B4", "#74ADD1", "#ABD9E9",
+                           "#FEE090", "#FDAE61", "#F46D43", "#D73027",
+                           "#A50026"))
+cluster_colors <- c(setNames(ramp(12), as.character(1:12)), "F" = "grey65")
+
+# Lesion stage from the Class column. Anything else (e.g. advanced
+# necrosis) becomes NA and is left out of panels E and F.
+stage_order  <- c("Uninvolved areas", "Non-necrotic lesions",
+                  "Necrotic lesions")
+stage_colors <- c("Uninvolved areas"     = "#BDBDBD",
+                  "Non-necrotic lesions" = "#FED976",
+                  "Necrotic lesions"     = "#FC4E2A")
+
+clean_stage <- function(x) {
+  x <- trimws(as.character(x))
+  out <- case_when(
+    grepl("^un.?involved areas?$",   x, ignore.case = TRUE) ~ stage_order[1],
+    grepl("^non-necrotic lesions?$", x, ignore.case = TRUE) ~ stage_order[2],
+    grepl("^necrotic lesions?$",     x, ignore.case = TRUE) ~ stage_order[3],
+    TRUE ~ NA_character_
+  )
+  factor(out, levels = stage_order)
+}
+
+# raw Class labels and the stage each one is assigned to
+table(Class = sce$Class, stage = clean_stage(sce$Class), useNA = "ifany")
+```
+
+## Panel C: epithelial UMAP by Celda cluster
+
+```{r panel-c, fig.width = 3.5, fig.height = 3.5}
+umap_c <- as.data.frame(reducedDim(sce, "celda_UMAP")[, 1:2])
+colnames(umap_c) <- c("UMAP_1", "UMAP_2")
+umap_c$cluster <- factor(cell_clusters, levels = cluster_levels)
+
+# random draw order so no cluster is painted on top
+set.seed(1)
+umap_c <- umap_c[sample(nrow(umap_c)), ]
+
+# labels at the cluster median, then nudged by hand: c(dx, dy) in UMAP units
+label_c <- umap_c %>%
+  group_by(cluster) %>%
+  summarize(UMAP_1 = median(UMAP_1), UMAP_2 = median(UMAP_2),
+            .groups = "drop")
+nudges <- list(
+  "5"  = c(-1.6,  0),
+  "11" = c( 0,   -0.6),
+  "12" = c(-0.5, -0.6),
+  "3"  = c( 0.4,  0.4)
+)
+for (k in names(nudges)) {
+  i <- label_c$cluster == k
+  label_c$UMAP_1[i] <- label_c$UMAP_1[i] + nudges[[k]][1]
+  label_c$UMAP_2[i] <- label_c$UMAP_2[i] + nudges[[k]][2]
+}
+
+p_c <- ggplot(umap_c, aes(UMAP_1, UMAP_2, colour = cluster)) +
+  rasterise(geom_point(size = 0.4, stroke = 0), dpi = 600) +
+  geom_text_repel(
+    data = label_c, aes(label = cluster),
+    colour = "black", size = 2.8, fontface = "bold",
+    bg.color = "white", bg.r = 0.15,
+    seed = 1, min.segment.length = Inf, max.overlaps = Inf
+  ) +
+  umap_arrows(umap_c) +
+  scale_colour_manual(values = cluster_colors) +
+  coord_fixed(clip = "off") +
+  theme_void(base_size = 8) +
+  theme(legend.position = "none",
+        plot.margin = margin(1, 1, 1, 1, "mm"))
+
+p_c
+
+save_umap(p_c, umap_c, "FigC_epithelial_umap.pdf")
+```
+
+## Panel D: marker dot plot by Celda cluster
+
+Columns are grouped by cell state; rows by the programme each marker
+reports, so the plot reads as a diagonal. Colour is the mean **raw
+count** per cluster, z-scored across clusters (clipped at +/- 2.5); dot
+size is the percentage of cells with a count \> 0.
+
+```{r panel-d, fig.width = 4.7, fig.height = 4.5}
+cluster_groups_d <- list(
+  "AT1"          = c("2", "4"),
+  "AT2"          = c("1", "3", "5"),
+  "Transitional" = c("6", "7", "8"),
+  "Squamous"     = c("9", "10", "11", "12"),
+  "Excl."        = c("F")
+)
+gene_groups_d <- list(
+  "AT2"            = c("Lamp3", "Fgfr2"),
+  "Prolif."        = c("Mki67"),
+  "Transitional"   = c("Itgb6", "Cldn7"),
+  "AT1"            = c("Ager", "Pdpn", "Hopx"),
+  "Inflam."        = c("Nos2", "Arg1"),
+  "Basal / squam." = c("Trp63", "Egfr", "Ereg", "Ceacam1", "Sprr2d"),
+  "Mesench."       = c("Col1a1", "Pdgfra", "Pdgfrb"),
+  "Myeloid"        = c("Adgre1", "Mrc1", "Ly6g")
+)
+gene_order_d  <- unlist(gene_groups_d, use.names = FALSE)
+missing_genes <- setdiff(gene_order_d, rownames(sce))
+if (length(missing_genes)) {
+  stop("Panel D genes not in the SCE: ",
+       paste(missing_genes, collapse = ", "))
+}
+
+dot_d <- dot_summary(assay(sce, "counts")[gene_order_d, , drop = FALSE],
+                     cell_clusters, cluster_groups_d, gene_groups_d)
+
+p_d <- ggplot(dot_d, aes(x = group, y = gene)) +
+  geom_point(aes(size = pct_expr, fill = avg_scaled),
+             shape = 21, colour = "grey30", stroke = 0.15) +
+  facet_grid(gene_group ~ col_group,
+             scales = "free", space = "free", switch = "y") +
+  scale_size_area(max_size = 4.5, limits = c(0, 100),
+                  breaks = c(25, 50, 75, 100),
+                  name = "Cells\nexpressing (%)") +
+  scale_fill_viridis_c(option = "mako", direction = -1,
+                       limits = c(-z_lim, z_lim), breaks = c(-2, 0, 2),
+                       name = "Mean expression\n(row z-score)") +
+  labs(x = "Celda cluster", y = NULL) +
+  theme_classic(base_size = 7) +
+  theme(
+    axis.text.y       = element_text(face = "italic", colour = "black",
+                                     size = 6.5),
+    axis.text.x       = element_text(colour = "black", size = 6.5),
+    axis.line         = element_blank(),
+    axis.ticks        = element_line(linewidth = 0.25),
+    panel.border      = element_rect(fill = NA, linewidth = 0.25,
+                                     colour = "grey50"),
+    panel.spacing     = unit(1, "mm"),
+    strip.background  = element_blank(),
+    strip.placement   = "outside",
+    strip.text.x      = element_text(face = "bold", size = 6.5),
+    strip.text.y.left = element_text(angle = 0, hjust = 1, size = 6.5),
+    legend.key.size   = unit(3, "mm"),
+    legend.title      = element_text(size = 6.5),
+    legend.text       = element_text(size = 6.5)
+  ) +
+  guides(size = guide_legend(order = 1,
+                             override.aes = list(fill = "grey60")),
+         fill = guide_colourbar(order = 2, barheight = unit(18, "mm")))
+
+p_d
+
+ggsave(file.path(params$out_dir, "FigD_epithelial_dotplot.pdf"), p_d,
+       width = 120, height = 115, units = "mm", useDingbats = FALSE)
+```
+
+## Panel E: TSCAN trajectory coloured by lesion stage
+
+The tree is the TSCAN minimum spanning tree between `TSCAN_clusters`
+centres (clusters 7 and 8 form one node, "7&8"). Edges to cluster F are
+not drawn. Cells outside the three stages are drawn in light grey.
+
+```{r panel-e, fig.width = 3.5, fig.height = 3.5}
+traj_stage <- clean_stage(sce$Class)
+message(sum(is.na(traj_stage)),
+        " cells not in the three stages (drawn in grey)")
+
+## TSCAN tree: edges and node positions
+tscan_res <- getTSCANResults(sce, analysisName = "Pseudotime")
+sce_by_cl <- aggregateAcrossCells(sce, ids = sce$TSCAN_clusters)
+
+edge_df <- reportEdges(sce_by_cl, mst = tscan_res$mst, clusters = NULL,
+                       use.dimred = "celda_UMAP")
+edge_df <- edge_df[!grepl("(^|--)F(--|$)", edge_df$edge), ]
+colnames(edge_df)[2:3] <- c("UMAP_1", "UMAP_2")
+
+node_df <- as.data.frame(reducedDim(sce_by_cl, "celda_UMAP")[, 1:2])
+colnames(node_df) <- c("UMAP_1", "UMAP_2")
+node_df$cluster <- as.character(sce_by_cl$ids)
+
+# node label nudges: c(dx, dy) in UMAP units
+lab_nudge <- list(
+  "1" = c( 0.0, 0.7),
+  "3" = c( 0.0, 0.7),
+  "5" = c(-0.6, 0.4)
+)
+node_df$dx <- 0
+node_df$dy <- 0
+for (k in names(lab_nudge)) {
+  i <- node_df$cluster == k
+  node_df$dx[i] <- lab_nudge[[k]][1]
+  node_df$dy[i] <- lab_nudge[[k]][2]
+}
+
+## cells
+umap_e <- as.data.frame(reducedDim(sce, "celda_UMAP")[, 1:2])
+colnames(umap_e) <- c("UMAP_1", "UMAP_2")
+umap_e$stage <- traj_stage
+
+bg_df <- umap_e[is.na(umap_e$stage), ]
+fg_df <- umap_e[!is.na(umap_e$stage), ]
+set.seed(1)
+fg_df <- fg_df[sample(nrow(fg_df)), ]
+
+p_e <- ggplot(fg_df, aes(UMAP_1, UMAP_2)) +
+  rasterise(geom_point(data = bg_df, colour = "grey92", size = 0.4,
+                       stroke = 0), dpi = 600) +
+  rasterise(geom_point(aes(colour = stage), size = 0.4, stroke = 0),
+            dpi = 600) +
+  geom_path(data = edge_df, aes(group = edge),
+            colour = "white", linewidth = 1.4, lineend = "round") +
+  geom_path(data = edge_df, aes(group = edge),
+            colour = "black", linewidth = 0.5, lineend = "round") +
+  geom_point(data = node_df, shape = 21, fill = "white",
+             colour = "black", size = 1.8, stroke = 0.5) +
+  geom_text_repel(
+    data = node_df, aes(label = cluster),
+    nudge_x = node_df$dx, nudge_y = node_df$dy,
+    colour = "black", size = 2.8, fontface = "bold",
+    bg.color = "white", bg.r = 0.15,
+    point.padding = unit(1.5, "mm"), box.padding = unit(1, "mm"),
+    min.segment.length = Inf, seed = 1
+  ) +
+  umap_arrows(umap_e) +
+  scale_colour_manual(values = stage_colors, limits = stage_order,
+                      name = NULL) +
+  guides(colour = guide_legend(override.aes = list(size = 2.5))) +
+  coord_fixed(clip = "off") +
+  theme_void(base_size = 8) +
+  theme(
+    legend.position        = "inside",
+    legend.position.inside = c(0.02, 0.98),
+    legend.justification   = c(0, 1),
+    legend.text            = element_text(size = 7),
+    legend.key.size        = unit(3.5, "mm"),
+    plot.margin            = margin(1, 1, 1, 1, "mm")
+  )
+
+p_e
+
+save_umap(p_e, umap_e, "FigE_trajectory_stage_umap.pdf")
+```
+
+## Panel F: cluster composition by lesion stage
+
+Cells in clusters 1-12 with a lesion stage; cluster F and cells outside
+the three stages are excluded. Cluster numbers are printed on segments
+covering at least 2% of a bar.
+
+```{r panel-f, fig.width = 2.8, fig.height = 3}
+plot_df <- data.frame(
+  celda_cluster = cell_clusters,
+  stage         = clean_stage(sce$Class)
+) %>%
+  filter(!is.na(stage), celda_cluster != "F") %>%
+  mutate(celda_cluster = factor(celda_cluster,
+                                levels = as.character(1:12)))
+stopifnot(!anyNA(plot_df$celda_cluster))
+
+# x-axis labels with cell counts
+n_stage  <- table(plot_df$stage)
+x_labels <- setNames(
+  paste0(sub(" ", "\n", names(n_stage)),
+         "\n(n = ", comma(as.integer(n_stage)), ")"),
+  names(n_stage)
+)
+
+prop_df <- plot_df %>%
+  count(stage, celda_cluster, name = "n", .drop = FALSE) %>%
+  group_by(stage) %>%
+  mutate(proportion = n / sum(n)) %>%
+  ungroup()
+
+# white text on dark fills, black on light
+lum <- function(h) {
+  m <- col2rgb(h) / 255
+  0.2126 * m[1, ] + 0.7152 * m[2, ] + 0.0722 * m[3, ]
+}
+text_colors <- setNames(ifelse(lum(cluster_colors) < 0.45, "white", "black"),
+                        names(cluster_colors))
+
+p_f <- ggplot(prop_df, aes(stage, proportion, fill = celda_cluster)) +
+  geom_col(width = 0.72, colour = "white", linewidth = 0.2) +
+  geom_text(
+    aes(label = ifelse(proportion >= 0.02, as.character(celda_cluster), ""),
+        colour = celda_cluster),
+    position = position_stack(vjust = 0.5),
+    size = 2, fontface = "bold"
+  ) +
+  scale_fill_manual(values = cluster_colors) +
+  scale_colour_manual(values = text_colors) +
+  scale_x_discrete(labels = x_labels) +
+  scale_y_continuous(labels = percent_format(accuracy = 1),
+                     breaks = seq(0, 1, 0.2),
+                     expand = expansion(mult = c(0, 0.01))) +
+  labs(x = NULL, y = "Proportion of cells\n(clusters 1–12)") +
+  theme_classic(base_size = 8) +
+  theme(
+    legend.position = "none",
+    axis.text       = element_text(colour = "black"),
+    axis.text.x     = element_text(lineheight = 0.9),
+    axis.line       = element_line(linewidth = 0.3),
+    axis.ticks      = element_line(linewidth = 0.3),
+    plot.margin     = margin(2, 2, 2, 2, "mm")
+  )
+
+p_f
+
+ggsave(file.path(params$out_dir, "FigF_stage_composition.pdf"), p_f,
+       width = 70, height = 75, units = "mm", device = cairo_pdf)
+```
+
+## Table S1: numbers behind panel F
+
+One row per cluster (1-12), with the cell count and the percentage of
+that stage's cells. The Total row matches the n under each bar.
+
+```{r table-s1}
+supp_tab <- prop_df %>%
+  transmute(Cluster = as.character(celda_cluster), stage, n,
+            pct = round(100 * proportion, 1)) %>%
+  bind_rows(
+    prop_df %>%
+      group_by(stage) %>%
+      summarise(n = sum(n), .groups = "drop") %>%
+      mutate(Cluster = "Total", pct = 100)
+  ) %>%
+  pivot_wider(names_from = stage, values_from = c(n, pct),
+              names_vary = "slowest", names_glue = "{stage} ({.value})")
+names(supp_tab) <- sub("(pct)", "(%)", names(supp_tab), fixed = TRUE)
+
+knitr::kable(supp_tab)
+
+write.csv(supp_tab,
+          file.path(params$table_dir,
+                    "TableS1_epithelial_cluster_stage_composition.csv"),
+          row.names = FALSE)
+```
+
+# Part 2. Epithelial Celda modules (panels G-J)
+
+## Shared inputs: log-normalised expression, modules, pseudotime
+
+```{r modules-shared}
+# log-normalised expression used for DE and the G-J heatmaps
+sce <- runNormalization(sce, useAssay = "counts", outAssayName = "logcounts",
+                        normalizationMethod = "logNormCounts")
+
+pseudotime_col <- "TSCAN_pseudotime"
+stopifnot(!all(is.na(sce[[pseudotime_col]])))
+
+# genes in each Celda module (columns L1..L60), ordered by contribution
+mod_table <- as.data.frame(featureModuleTable(sce))
+gene_module <- bind_rows(lapply(names(mod_table), function(m) {
+  g <- as.character(mod_table[[m]])
+  g <- g[!is.na(g) & g != ""]
+  tibble(Gene = g, module = m, celda_rank = seq_along(g))
+}))
+stopifnot(!anyDuplicated(gene_module$Gene))
+
+# module activity per cell: module counts scaled to 10,000 per cell, log2
+fm <- factorizeMatrix(sce, type = "counts")
+cell_m_counts   <- t(fm$counts$cell)                    # cells x modules
+module_activity <- log2(cell_m_counts / (rowSums(cell_m_counts) / 1e4) + 1)
+if (all(colnames(sce) %in% rownames(module_activity))) {
+  module_activity <- module_activity[colnames(sce), , drop = FALSE]
+}
+stopifnot(nrow(module_activity) == ncol(sce))
+
+# column layout of panels G and J (cluster F not shown)
+cluster_groups_gj <- list(
+  "AT1"          = c("2", "4"),
+  "AT2"          = c("1", "3", "5"),
+  "Transitional" = c("6", "7", "8"),
+  "Squamous"     = c("9", "10", "11", "12")
+)
+cluster_order_gj <- unlist(cluster_groups_gj, use.names = FALSE)
+
+# mean TSCAN pseudotime per cluster; one 0-60 colour scale for G and J
+traj_score <- sapply(cluster_order_gj, function(cl) {
+  mean(sce[[pseudotime_col]][cell_clusters == cl], na.rm = TRUE)
+})
+stopifnot(!anyNA(traj_score), max(traj_score) <= 60)
+traj_col <- colorRamp2(c(0, 60), c("#F2F0F7", "#08306B"))
+```
+
+## Module marker heatmap (used for panels G and J)
+
+For a set of modules:
+
+1.  Each cell is assigned to its dominant module: module activity is
+    z-scored across cells, and the highest z-score wins if it is \>=
+    0.5. Other cells are left out of the DE.
+2.  Wilcoxon DE (singleCellTK `runDEAnalysis`): each module's cells
+    versus the cells of the other modules in the set. Modules with \< 20
+    cells are skipped.
+3.  Per module, the 3 module genes with FDR \< 0.05 and the largest
+    positive log2 fold change are shown.
+4.  The heatmap shows the mean log-normalised expression per cluster,
+    z-scored per gene. Within a module, genes are ordered by the cluster
+    they peak in.
+
+```{r heatmap-function}
+module_marker_heatmap <- function(module_labels, heat_colors,
+                                  top_n = 3, min_z = 0.5, min_cells = 20) {
+  mods <- names(module_labels)
+  stopifnot(all(mods %in% colnames(module_activity)),
+            all(mods %in% gene_module$module))
+
+  ## 1) dominant module per cell
+  act_z    <- scale(module_activity[, mods, drop = FALSE])
+  best_idx <- max.col(act_z, ties.method = "first")
+  best_z   <- act_z[cbind(seq_len(nrow(act_z)), best_idx)]
+  dominant <- ifelse(best_z >= min_z, mods[best_idx], NA_character_)
+  print(table(dominant, cluster = cell_clusters, useNA = "ifany"))
+
+  sizes        <- table(dominant)
+  mods_present <- intersect(mods, names(sizes)[sizes >= min_cells])
+  if (length(setdiff(mods, mods_present))) {
+    warning("Modules with < ", min_cells, " cells, skipped in DE: ",
+            paste(setdiff(mods, mods_present), collapse = ", "))
+  }
+  stopifnot(length(mods_present) > 1)
+
+  sce_mod <- sce[, which(dominant %in% mods_present)]
+  sce_mod$dominant_module <- dominant[which(dominant %in% mods_present)]
+
+  ## 2) DE: each module group vs the other module groups, no filters
+  de_all <- bind_rows(lapply(mods_present, function(m) {
+    analysis_name <- paste0("Module_", m, "_vs_rest")
+    sce_mod <- runDEAnalysis(
+      inSCE = sce_mod, method = "wilcox", useAssay = "logcounts",
+      class = "dominant_module",
+      classGroup1 = m, classGroup2 = setdiff(mods_present, m),
+      analysisName = analysis_name,
+      groupName1 = m, groupName2 = "Other_modules",
+      onlyPos = FALSE, log2fcThreshold = NULL, fdrThreshold = NULL,
+      minGroup1MeanExp = NULL, maxGroup2MeanExp = NULL,
+      minGroup1ExprPerc = NULL, maxGroup2ExprPerc = NULL,
+      overwrite = TRUE
+    )
+    res <- as.data.frame(metadata(sce_mod)$diffExp[[analysis_name]]$result)
+    res$module <- m
+    res
+  }))
+
+  ## 3) top markers: each module's own genes, ranked by DE
+  top_genes <- de_all |>
+    mutate(Gene = as.character(Gene)) |>
+    inner_join(gene_module, by = c("Gene", "module")) |>
+    filter(!is.na(FDR), FDR < 0.05, Log2_FC > 0) |>
+    group_by(module) |>
+    arrange(desc(Log2_FC), FDR, celda_rank, .by_group = TRUE) |>
+    slice_head(n = top_n) |>
+    ungroup()
+  print(count(top_genes, module))
+  stopifnot(nrow(top_genes) > 1)
+
+  ## 4) mean expression per cluster, z-scored per gene
+  expr <- assay(sce, "logcounts")[top_genes$Gene, , drop = FALSE]
+  mean_expr <- sapply(cluster_order_gj, function(cl) {
+    Matrix::rowMeans(expr[, which(cell_clusters == cl), drop = FALSE])
+  })
+  rownames(mean_expr) <- top_genes$Gene
+
+  gene_sd   <- apply(mean_expr, 1, sd)
+  top_genes <- top_genes[is.finite(gene_sd) & gene_sd > 0, ]
+
+  top_genes <- top_genes |>
+    mutate(
+      module   = factor(module, levels = mods),
+      peak_col = max.col(mean_expr[Gene, , drop = FALSE],
+                         ties.method = "first")
+    ) |>
+    arrange(module, peak_col, desc(Log2_FC))
+
+  # colours are capped at +/- 2 by colorRamp2
+  z <- t(scale(t(mean_expr[top_genes$Gene, , drop = FALSE])))
+
+  ## 5) heatmap
+  row_blocks <- factor(
+    unname(module_labels[as.character(top_genes$module)]),
+    levels = unname(module_labels[levels(droplevels(top_genes$module))])
+  )
+  col_blocks <- factor(
+    rep(names(cluster_groups_gj), lengths(cluster_groups_gj)),
+    levels = names(cluster_groups_gj)
+  )
+
+  ht <- Heatmap(
+    z,
+    name = "Scaled expression",
+    col  = colorRamp2(c(-2, 0, 2), heat_colors),
+    cluster_rows = FALSE, cluster_columns = FALSE,
+    row_split = row_blocks, row_gap = unit(1, "mm"),
+    row_title_rot = 0, row_title_gp = gpar(fontsize = 8),
+    column_split = col_blocks, column_gap = unit(1.5, "mm"),
+    column_title_gp = gpar(fontsize = 8, fontface = "bold"),
+    column_names_side = "top", column_names_rot = 0,
+    column_names_centered = TRUE, column_names_gp = gpar(fontsize = 8),
+    row_names_gp = gpar(fontsize = 7, fontface = "italic"),
+    rect_gp = gpar(col = "white", lwd = 0.5),
+    width  = unit(ncol(z) * 5, "mm"),
+    height = unit(nrow(z) * 3.5, "mm"),
+    top_annotation = HeatmapAnnotation(
+      Pseudotime = traj_score,
+      col = list(Pseudotime = traj_col),
+      annotation_name_side = "right",
+      annotation_name_gp = gpar(fontsize = 8),
+      simple_anno_size = unit(3, "mm")
+    ),
+    heatmap_legend_param = list(
+      at = -2:2, labels = c("≤−2", "−1", "0", "1", "≥2"),
+      direction = "horizontal", title_position = "topcenter"
+    )
+  )
+
+  markers <- top_genes |>
+    transmute(module = as.character(module),
+              label  = unname(module_labels[as.character(module)]),
+              Gene, Log2_FC, FDR, celda_rank)
+
+  list(ht = ht, markers = markers)
+}
+
+# draw a heatmap to a PDF sized to fit it, and save its marker table
+save_heatmap <- function(res, pdf_file, csv_file) {
+  drawn <- draw(res$ht, heatmap_legend_side = "bottom",
+                annotation_legend_side = "right")
+  w <- convertWidth(ComplexHeatmap:::width(drawn), "inches", valueOnly = TRUE)
+  h <- convertHeight(ComplexHeatmap:::height(drawn), "inches",
+                     valueOnly = TRUE)
+  cairo_pdf(file.path(params$out_dir, pdf_file), width = w, height = h)
+  draw(res$ht, heatmap_legend_side = "bottom",
+       annotation_legend_side = "right")
+  invisible(dev.off())
+  write.csv(res$markers, file.path(params$table_dir, csv_file),
+            row.names = FALSE)
+}
+```
+
+## Panel G: cell-state module markers
+
+```{r panel-g, fig.width = 6, fig.height = 7}
+res_g <- module_marker_heatmap(
+  module_labels = c(
+    L30 = "L30: AT1 (1)",
+    L33 = "L33: AT1 (2)",
+    L15 = "L15: AT2 (1)",
+    L16 = "L16: AT2 (2)",
+    L50 = "L50: Leukocyte-associated",
+    L55 = "L55: Squamous (1)",
+    L58 = "L58: Squamous (2)",
+    L60 = "L60: Epithelial stress",
+    L1  = "L1: Squamous (3)",
+    L4  = "L4: Mucosecretory"
+  ),
+  heat_colors = c("#2166AC", "#F7F7F7", "#B2182B")
+)
+save_heatmap(res_g, "FigG_state_module_markers.pdf",
+             "FigG_state_module_markers.csv")
+knitr::kable(res_g$markers)
+```
+
+## Panel H: L55 module activity on the UMAP
+
+```{r panel-h, fig.width = 2.4, fig.height = 2}
+p_h <- plotDimReduceModule(
+  x = sce, reducedDimName = "celda_UMAP", modules = 55,
+  size = 0.10, rescale = TRUE, decreasing = FALSE
+) +
+  scale_colour_gradient(low = "grey88", high = "#B2182B",
+                        limits = c(0, 1), breaks = c(0, 0.5, 1),
+                        name = "Scaled module\nprobability") +
+  coord_fixed(ratio = 1) +
+  labs(title = "L55: Squamous (1)", x = "UMAP 1", y = "UMAP 2") +
+  theme_classic(base_size = 7, base_family = "sans") +
+  theme(
+    strip.text       = element_blank(),
+    strip.background = element_blank(),
+    axis.text        = element_blank(),
+    axis.ticks       = element_blank(),
+    axis.title       = element_text(size = 7, colour = "black"),
+    axis.line        = element_line(
+      linewidth = 0.25,
+      arrow = grid::arrow(length = unit(1.2, "mm"), type = "closed")
+    ),
+    plot.title    = element_text(size = 7, face = "bold", hjust = 0.5),
+    legend.title  = element_text(size = 6.5),
+    legend.text   = element_text(size = 6),
+    legend.margin = margin(0, 0, 0, 0),
+    plot.margin   = margin(3, 3, 3, 3)
+  ) +
+  guides(colour = guide_colourbar(barwidth = unit(2, "mm"),
+                                  barheight = unit(14, "mm"),
+                                  title.position = "top",
+                                  ticks.colour = "white",
+                                  frame.colour = NA))
+
+p_h
+
+ggsave(file.path(params$out_dir, "FigH_L55_module_umap.pdf"), p_h,
+       device = cairo_pdf, width = 60, height = 50, units = "mm",
+       bg = "white")
+```
+
+## Panel I: single-cell heatmap of module L55
+
+Columns are cells: 150 per cluster (randomly sampled if larger), ordered
+within each cluster by L55 activity. Clusters follow the trajectory: AT2
+trunk (1, 3, 5), AT1 branch (4, 2), lesion branch (6-12). Rows are the
+top 13 L55 genes in Celda order, log-normalised and z-scored per gene.
+The top bars show the cluster (panel C colours) and the per-cell L55
+activity (module proportion, rescaled to 0-1 as in celda).
+
+```{r panel-i, fig.width = 3.5, fig.height = 2.4}
+module_i    <- "L55"
+n_genes     <- 13
+n_per_clust <- 150
+z_cap       <- 2
+order_i     <- c("1", "3", "5",                         # AT2 trunk
+                 "4", "2",                              # AT1 branch
+                 "6", "7", "8", "9", "10", "11", "12")  # lesion branch
+
+genes_i <- as.character(mod_table[[module_i]])
+genes_i <- head(genes_i[!is.na(genes_i) & genes_i != "" &
+                          genes_i %in% rownames(sce)], n_genes)
+stopifnot(length(genes_i) > 1)
+
+activity <- factorizeMatrix(sce, type = "proportion")$proportions$cell[
+  module_i, ]
+activity <- (activity - min(activity)) / (max(activity) - min(activity))
+
+set.seed(1)
+idx_i <- unlist(lapply(order_i, function(k) {
+  i <- which(cell_clusters == k)
+  if (length(i) > n_per_clust) i <- sample(i, n_per_clust)
+  i[order(activity[i])]                     # low -> high within each cluster
+}))
+
+z_i <- t(scale(t(as.matrix(assay(sce, "logcounts")[genes_i, idx_i]))))
+z_i[is.na(z_i)] <- 0
+col_cl <- factor(cell_clusters[idx_i], levels = order_i)
+
+ht_i <- Heatmap(
+  z_i,
+  name = "Expression\n(z-score)",
+  col  = colorRamp2(c(-z_cap, 0, z_cap), c("#2166AC", "#F7F7F7", "#B2182B")),
+  cluster_rows = FALSE, cluster_columns = FALSE,
+  show_column_names = FALSE,
+  row_names_gp = gpar(fontsize = 6, fontface = "italic"),
+  row_names_side = "right",
+  column_split = col_cl, column_gap = unit(0.3, "mm"),
+  column_title_gp = gpar(fontsize = 6), column_title_side = "bottom",
+  top_annotation = HeatmapAnnotation(
+    Cluster  = col_cl,
+    Activity = anno_barplot(activity[idx_i], border = FALSE, bar_width = 1,
+                            ylim = c(0, 1),
+                            gp = gpar(fill = "#B2182B", col = NA),
+                            height = unit(6, "mm"),
+                            axis_param = list(at = c(0, 1),
+                                              gp = gpar(fontsize = 5))),
+    col = list(Cluster = cluster_colors[order_i]),
+    annotation_name_side = "right",
+    annotation_name_gp = gpar(fontsize = 6),
+    simple_anno_size = unit(2, "mm"),
+    gap = unit(0.6, "mm"),
+    show_legend = FALSE
+  ),
+  use_raster = TRUE, raster_quality = 4,
+  heatmap_legend_param = list(
+    at = c(-z_cap, 0, z_cap),
+    labels = c(paste0("≤", -z_cap), "0", paste0("≥", z_cap)),
+    title_gp = gpar(fontsize = 6), labels_gp = gpar(fontsize = 6),
+    legend_height = unit(10, "mm"), grid_width = unit(2, "mm")
+  )
+)
+
+draw_i <- function() {
+  draw(ht_i, column_title = "L55: Squamous (1)",
+       column_title_gp = gpar(fontsize = 7, fontface = "bold"),
+       heatmap_legend_side = "right")
+}
+draw_i()
+
+cairo_pdf(file.path(params$out_dir, "FigI_L55_cell_heatmap.pdf"),
+          width = 90 / 25.4, height = 62 / 25.4)
+draw_i()
+invisible(dev.off())
+```
+
+## Panel J: pathway / stress-response module markers
+
+```{r panel-j, fig.width = 6, fig.height = 6}
+res_j <- module_marker_heatmap(
+  module_labels = c(
+    L54 = "L54: Proliferation",
+    L38 = "L38: Interferon and adhesion",
+    L41 = "L41: Interferon response",
+    L52 = "L52: Inflammatory response",
+    L51 = "L51: TNF/NF-κB and hypoxia response",
+    L56 = "L56: Hypoxia / glycolysis",
+    L57 = "L57: IL-33 associated",
+    L59 = "L59: Epithelial growth and migration"
+  ),
+  heat_colors = c("#178F92", "#F7F7F2", "#D95F0E")
+)
+save_heatmap(res_j, "FigJ_pathway_module_markers.pdf",
+             "FigJ_pathway_module_markers.csv")
+knitr::kable(res_j$markers)
+```
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```
