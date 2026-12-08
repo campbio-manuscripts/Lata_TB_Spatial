@@ -1,0 +1,217 @@
+---
+title: "TB-associated modules across human bronchial histology grades"
+output:
+  html_document:
+    toc: true
+params:
+  data_dir: "/restricted/projectnb/camplab/home/jiaqi/Cancer_comparison"
+---
+
+## Analysis and inputs
+
+This notebook generates the six-panel GSE109743 figure from raw counts and saved mouse-to-human ortholog mappings. The top row shows L55, L58 and L1. The bottom row shows L54, L56 and L59. Each module is scored across the same biopsies using the same expressed protein-coding background.
+
+Run the chunks in order or knit in a clean R session on the SCC. The five input files listed below should be in `params$data_dir`. The final chunk writes an SVG and a PDF beside the notebook.
+
+```{r setup, message=FALSE}
+library(EnsDb.Hsapiens.v75)
+library(dplyr)
+library(ggplot2)
+
+data_dir <- params$data_dir
+inputs <- c(
+  metadata = "GSE109743_SAMPLES.txt",
+  counts = "GSE109743_exp_count.txt",
+  modules = "Celda_module_gene_list_1103.xlsx",
+  original_map = "celda_mouse_human_orthologs.rds",
+  additional_map = "celda_L54_L56_L41_orthologs.rds"
+)
+paths <- setNames(file.path(data_dir, inputs), names(inputs))
+missing <- paths[!file.exists(paths)]
+if (length(missing)) stop("Missing input files: ", paste(missing, collapse = ", "))
+
+grades <- c("normal", "hyperplasia", "metaplasia", "mild dysplasia",
+            "moderate dysplasia", "severe dysplasia")
+primary <- c("L55", "L58", "L1")
+displayed_secondary <- c("L54", "L56", "L59")
+displayed <- c(primary, displayed_secondary)
+
+tested <- displayed
+```
+
+## Select biopsies and align expression columns
+
+```{r cohort}
+meta <- read.delim(paths[["metadata"]], row.names = 1)
+biopsy <- subset(meta, characteristics..passed.QC == TRUE &
+                   source.name == "endobronchial biopsy" &
+                   characteristics..dysplasia.grade %in% grades)
+counts <- as.matrix(read.delim(paths[["counts"]], row.names = 1, check.names = FALSE))
+id_candidates <- list(rownames(biopsy), as.character(biopsy$title))
+matched <- vapply(id_candidates, function(ids) {
+  length(ids) == nrow(biopsy) && !anyNA(ids) && !anyDuplicated(ids) &&
+    all(ids %in% colnames(counts))
+}, logical(1))
+stopifnot(any(matched))
+biopsy <- data.frame(
+  sample_id = id_candidates[[which(matched)[1]]],
+  patient_id = biopsy$characteristics..patient.ID,
+  histology = factor(biopsy$characteristics..dysplasia.grade, levels = grades)
+)
+
+stopifnot(!anyDuplicated(colnames(counts)), all(biopsy$sample_id %in% colnames(counts)),
+          !anyNA(biopsy$patient_id), nrow(biopsy) == 291L,
+          n_distinct(biopsy$patient_id) == 49L)
+counts <- counts[, biopsy$sample_id, drop = FALSE]
+stopifnot(identical(colnames(counts), biopsy$sample_id))
+
+biopsy |>
+  group_by(histology) |>
+  summarise(biopsies = n(), patients = n_distinct(patient_id), .groups = "drop")
+```
+
+## Build the expressed protein-coding background
+
+Use human Ensembl release 75 to identify protein-coding genes with positive total counts. Calculate TMM factors on the retained matrix, then transform to log₂ counts per million.
+
+```{r protein-coding}
+ids <- sub("\\.[0-9]+$", "", rownames(counts))
+stopifnot(!anyDuplicated(ids))
+annotation <- AnnotationDbi::select(
+  EnsDb.Hsapiens.v75, keys = ids, keytype = "GENEID", columns = c("GENEID", "GENEBIOTYPE")
+)
+biotype <- annotation$GENEBIOTYPE[match(ids, annotation$GENEID)]
+keep <- biotype %in% "protein_coding" & rowSums(counts) > 0
+counts_pc <- counts[keep, , drop = FALSE]
+rownames(counts_pc) <- ids[keep]
+stopifnot(nrow(counts_pc) == 20023L, all(colSums(counts_pc) > 0))
+dge <- edgeR::calcNormFactors(edgeR::DGEList(counts_pc), method = "TMM")
+log_cpm_pc <- edgeR::cpm(dge, log = TRUE, prior.count = 2)
+dim(log_cpm_pc)
+```
+
+## Assemble the ortholog sets and score each biopsy
+
+L59 is in the original mapping file. L54 and L56 are in the additional mapping file. Retain module membership from the workbook and count each eligible human gene once per module.
+
+```{r gene-sets}
+workbook <- readxl::read_excel(paths[["modules"]])
+mouse_members <- workbook |>
+  dplyr::select(all_of(tested)) |>
+  tidyr::pivot_longer(everything(), names_to = "module", values_to = "mouse_gene") |>
+  mutate(mouse_gene = trimws(as.character(mouse_gene))) |>
+  dplyr::filter(!is.na(mouse_gene), nzchar(mouse_gene)) |>
+  distinct(module, mouse_gene)
+
+maps <- bind_rows(readRDS(paths[["original_map"]]), readRDS(paths[["additional_map"]])) |>
+  dplyr::filter(orthology == "ortholog_one2one", human_id %in% rownames(log_cpm_pc)) |>
+  distinct(mouse_gene, human_id)
+members <- inner_join(mouse_members, maps, by = "mouse_gene") |>
+  distinct(module, human_id)
+gene_sets <- split(members$human_id, members$module)[tested]
+expected <- c(L55 = 28L, L58 = 33L, L1 = 6L, L54 = 58L,
+              L56 = 45L, L59 = 24L)
+print(lengths(gene_sets))
+stopifnot(identical(lengths(gene_sets), expected))
+```
+
+```{r gsva}
+params_gsva <- GSVA::gsvaParam(log_cpm_pc, gene_sets, kcdf = "Gaussian")
+scores <- GSVA::gsva(params_gsva)
+stopifnot(setequal(rownames(scores), tested),
+          identical(colnames(scores), biopsy$sample_id), all(is.finite(scores)))
+
+scores_long <- as.data.frame(t(scores)) |>
+  tibble::rownames_to_column("sample_id") |>
+  tidyr::pivot_longer(all_of(tested), names_to = "module", values_to = "score") |>
+  left_join(biopsy, by = "sample_id")
+```
+
+## Compare each histology grade with normal
+
+Fit a mixed model for each module with a patient-specific random intercept. Confidence intervals use Satterthwaite degrees of freedom. Adjust P values within each family: 15 primary comparisons and 15 exploratory secondary comparisons for the displayed secondary modules. The reported table and figure show only the six selected modules.
+
+```{r contrasts}
+all_contrasts <- scores_long |>
+  group_by(module) |>
+  group_modify(function(.x, .y) {
+    contrasts(.x$histology) <- contr.treatment(grades, base = 1)
+    fit <- lmerTest::lmer(score ~ histology + (1 | patient_id), data = .x)
+    b <- coef(summary(fit))[paste0("histology", grades[-1]), , drop = FALSE]
+    margin <- qt(0.975, df = b[, "df"]) * b[, "Std. Error"]
+    tibble(
+      histology = factor(grades[-1], levels = grades),
+      difference_vs_normal = b[, "Estimate"],
+      lower_95 = b[, "Estimate"] - margin,
+      upper_95 = b[, "Estimate"] + margin,
+      p_value = b[, "Pr(>|t|)"]
+    )
+  }) |>
+  ungroup() |>
+  mutate(family = if_else(module %in% primary, "primary", "secondary")) |>
+  group_by(family) |>
+  mutate(q_value = p.adjust(p_value, method = "BH")) |>
+  ungroup()
+stopifnot(sum(all_contrasts$family == "primary") == 15L,
+          sum(all_contrasts$family == "secondary") == 15L,
+          all(is.finite(all_contrasts$q_value)))
+
+figure_contrasts <- all_contrasts |>
+  dplyr::filter(module %in% displayed) |>
+  mutate(module = factor(module, levels = displayed),
+         stars = case_when(q_value < 0.001 ~ "***", q_value < 0.01 ~ "**",
+                           q_value < 0.05 ~ "*", TRUE ~ "")) |>
+  arrange(module, histology)
+print(figure_contrasts, n = 30)
+```
+
+## Six-panel figure
+
+```{r figure, fig.width=7.09, fig.height=4.53}
+titles <- c(L55 = "L55: Squamous (1)", L58 = "L58: Squamous (2)",
+            L1 = "L1: Squamous (3)", L54 = "L54: Proliferation",
+            L56 = "L56: Hypoxia/glycolysis", L59 = "L59: Epithelial growth and migration")
+palette <- setNames(c("#D9D9D9", "#FDD7C6", "#FBAE90",
+                      "#F47E60", "#D7432F", "#A3161D"), grades)
+n_by_grade <- table(biopsy$histology)
+x_labels <- setNames(sprintf("%s (%d)", tools::toTitleCase(grades),
+                             as.integer(n_by_grade[grades])), grades)
+
+plot_data <- scores_long |>
+  dplyr::filter(module %in% displayed) |>
+  mutate(module = factor(module, levels = displayed))
+annotation_y <- max(plot_data$score) + 0.08 * diff(range(plot_data$score))
+notes <- tibble(module = factor(displayed, levels = displayed),
+                histology = factor("normal", levels = grades),
+                label = paste(lengths(gene_sets[displayed]), "genes"))
+stars <- dplyr::filter(figure_contrasts, stars != "")
+
+p_six <- ggplot(plot_data, aes(histology, score)) +
+  geom_hline(yintercept = 0, colour = "grey85", linewidth = 0.3) +
+  geom_boxplot(aes(fill = histology), width = 0.62, outlier.shape = NA,
+               colour = "grey15", linewidth = 0.3) +
+  geom_point(position = position_jitter(width = 0.14, height = 0, seed = 1),
+             size = 0.45, colour = "grey35", alpha = 0.30, stroke = 0) +
+  geom_text(data = notes, aes(y = annotation_y, label = label),
+            hjust = 0.35, size = 2.1, family = "Helvetica", colour = "grey35") +
+  geom_text(data = stars, aes(y = annotation_y, label = stars),
+            size = 2.8, family = "Helvetica") +
+  facet_wrap(~ module, ncol = 3, labeller = labeller(module = as_labeller(titles))) +
+  scale_fill_manual(values = palette, guide = "none") +
+  scale_x_discrete(labels = x_labels) +
+  scale_y_continuous(breaks = scales::breaks_pretty(n = 4),
+                     expand = expansion(mult = c(0.04, 0.10))) +
+  labs(x = "Bronchial biopsy histology", y = "GSVA score") +
+  theme_classic(base_size = 7.5, base_family = "Helvetica") +
+  theme(strip.background = element_blank(), strip.text = element_text(face = "bold"),
+        axis.text = element_text(colour = "grey10"),
+        axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1),
+        axis.line = element_line(linewidth = 0.3),
+        axis.ticks = element_line(linewidth = 0.3),
+        panel.spacing = grid::unit(4, "mm"))
+p_six <- p_six + theme(strip.text = element_text(face = "bold", size = 8))
+ggsave("gsva_L55_L58_L1_L54_L56_L59.pdf", p_six, width = 180, height = 115,
+       units = "mm", device = grDevices::pdf, useDingbats = FALSE, bg = "white")
+ggsave("gsva_L55_L58_L1_L54_L56_L59.svg", p_six, width = 180, height = 115,
+       units = "mm", device = svglite::svglite, bg = "white")
+```
